@@ -106,12 +106,16 @@
 %ifdef MACHINE_V50SBC
 %define	START		0C000h		; FIXME: more ROM for development
 %define MODEL_BYTE	0FEh		; IBM PC/XT
+; %define MODEL_BYTE		0FCh	; IBM PC-AT Sub 4 Model 50 Sub 5 Model 60
+; %define MODEL_SUB_BYTE  004h 
 %define MIN_RAM_SIZE	32		; At least 32 KiB to boot the system
 %define MAX_RAM_SIZE	640		; Scan this much memory during POST
 %define RAM_TEST_BLOCK	16384		; block size for RAM test
 %define PIT_DELAY			; Use PIT polling for delays
 %define AT_KEYBOARD			; Has AT-compatible keyboard controller
 %define DISABLE_KBD_DURING_INTERRUPTS
+%define NO_DMA				; Don't initialize DMA controller and use PIO transfers
+; %define EBDA_SIZE	1		; 1KB reserved for EBDA; EBDA is required for PS/2 aux support
 ; Optional: Enable DS12885/DS12887 based RTC
 ;%define AT_RTC				; Has AT-compatible RTC
 ;%define AT_RTC_AUTODETECT		; Autodetect RTC presence
@@ -135,8 +139,12 @@
 ; 0 - none,	1 - 360 KB,	2 - 1.2 MB
 ; 3 - 720 KB,	4 - 1.44 MB,	6 - 2.88 MB
 ; Use two 1.44 MB drives by default
-%define DEFAULT_FLOPPIES 44h
+%define DEFAULT_FLOPPIES 40h
 
 ; Check for the boot sector signature
 ; Note: Most BIOSes do not check for it
 ; %define BOOT_SIGNATURE
+
+%ifndef MODEL_SUB_BYTE
+%define MODEL_SUB_BYTE 00h
+%endif 

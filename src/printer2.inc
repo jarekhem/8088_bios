@@ -28,7 +28,7 @@
 ;=========================================================================
 ; int_17  - BIOS Printer Services
 ;-------------------------------------------------------------------------
-	setloc	0EFD2h			; INT 17 Entry Point
+	setloc	0EFD4h			; INT 17 Entry Point
 int_17:
 	sti
 	push	bx

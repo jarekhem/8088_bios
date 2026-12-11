@@ -29,6 +29,9 @@
 ; You should have received a copy of the GNU General Public License
 ; along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ;
+; Modifications by DH for DMA controller issues with register writes and byte order
+; Updated 18/07/2024 to disable DMA and use Programmed IO based on PCJr BIOS
+;
 ;=========================================================================
 
 ;-------------------------------------------------------------------------
@@ -37,14 +40,15 @@
 fdc_dor_reg	equ	3F2h		; FDC digital output register (W)
 fdc_status_reg	equ	3F4h		; FDC main status register (R)
 fdc_data_reg	equ	3F5h		; FDC data register (R/W)
-fdc_dir_reg	equ	3F7h		; FDC digital input register (W)
-fdc_ccr_reg	equ	3F7h		; FDC control configuration register (R)
+fdc_dir_reg	equ	3F7h		; FDC digital input register (W) AKA LDCR
+fdc_ccr_reg	equ	3F7h		; FDC control configuration register (R) AKA LDCR
 
 ; FDC status register bits
 fdc_stat_ready	equ	80h		; 1 = FDC is ready to send / receive
 fdc_stat_dir	equ	40h		; 0 = CPU -> FDC; 1 = FDC -> CPU
 fdc_stat_dma	equ	20h		; 1 = DMA and IRQ enabled
 fdc_stat_busy	equ	10h		; 1 = FDC is busy
+fdc_exec_mode	equ	20h		; 1 = BBPC Execution Mode when DMA disabled 0 = Results Mode 
 
 ;-------------------------------------------------------------------------
 ; DMAC registers
@@ -59,6 +63,8 @@ dmac_mask_reg		equ	0Ah	; DMAC single mask bit register (W)
 dmac_mode_reg		equ	0Bh	; DMAC mode register (R/W)
 dmac_ff_reg		equ	0Ch	; DMAC set (R) or clear (W)
 					; first / last flip-flop
+dmac_all_mask_reg	equ	0Fh	; DMAC single mask bit register (W)
+
 dmapage_ch2_reg		equ	81h	; DMA page channel 2 register
 
 ;-------------------------------------------------------------------------
@@ -179,19 +185,20 @@ fdc_init:
 	test	al,40h
 	jnz	fdc_init_error
 .fdc_ready:
-	mov	al,08h			; FDC Sense Interrupt Status command
-	call	fdc_write		; send the command
-	jc	fdc_init_error
-	call	fdc_read		; read ST0
-	jc	fdc_init_error
-	mov	byte [fdc_ctrl_status],al  ; save ST0
-	mov	ah,al			; save AL to AH
-	call	fdc_read		; read current cylinder
-	jc	fdc_init_error
-	mov	byte [fdc_ctrl_status+1],al  ; save
-	and	ah,0C0h
-	cmp	ah,0C0h			; abnormal termination?
-	jne	fdc_init_error	; not an abnormal termination
+
+;	mov	al,08h			; FDC Sense Interrupt Status command, this returns C0 under DMA and causes issues with NO DMA status polling as reset does not raise IRQ!!
+;	call	fdc_write		; send the command
+;	jc	fdc_init_error
+;	call	fdc_read		; read ST0
+;	jc	fdc_init_error
+;	mov	byte [fdc_ctrl_status],al  ; save ST0
+;	mov	ah,al			; save AL to AH
+;	call	fdc_read		; read current cylinder
+;	jc	fdc_init_error
+;	mov	byte [fdc_ctrl_status+1],al  ; save
+;	and	ah,0C0h
+;	cmp	ah,0C0h			; abnormal termination?
+;	jne	fdc_init_error	; not an abnormal termination
 
 ; fall through to fdc_send_specify
 
@@ -207,16 +214,23 @@ fdc_init:
 ;	AX,CL,SI trashed
 ; Note:
 ;	Specify command parameters are obtained from table at INT 1Eh vector
+;       BBPC Modified to set Byte 1 bit 0 ND=1 to disable DMA
 ;-------------------------------------------------------------------------
 fdc_send_specify:
 	push	ds
+        push    bx
 	xor	si,si
 	mov	ds,si
+                                        ; BBPC Changed to disable DMA by setting ND bit, no need to change media bytes
 	lds	si,[1Eh*4]		; DS:SI -> INT 1Eh
 	mov	al,3		 	; FDC Specify command
 	mov	ah,byte [si]		; specify command - byte 0
-	mov	si,word [si+1]		; specify command - byte 1
-	mov	cl,3			; command length 3 bytes (AX, SI - low)
+	mov	bx,word [si+1]		; specify command - byte 1, do this first so we can disable DMA
+        or      bl, 0x01                ; Bit 0 on Byte 1 is ND Non-DMA =1 for disable DMA
+        mov     si, word bx             ; Copy bl to si (bh don't care)
+
+	mov	cl,3			; command length 3 bytes (AX, SI - low, SI - High don't care)
+        pop     bx
 	pop	ds
 	call	fdc_send_cmd		; send specify command to FDC
 	jc	fdc_init_error
@@ -286,7 +300,8 @@ int_13_fn08:
 	jne	.no_drives
 
 .check_drive_number:
-	mov	byte [bp+int_13_dl],ah	; pass number of drives to caller
+	;mov	byte [bp+int_13_dl],ah	; pass number of drives to caller
+	mov dh, ah
 	cmp	dl,ah			; requested drive number is larger
 					; than number of disks?
 	jnb	.non_existent_drive	; jump if non existent drive requested
@@ -349,6 +364,8 @@ int_13_fn08:
 	mov	byte [bp+int_13_bh],al	; clear BH just in case
 	mov	word [bp+int_13_cx],cx	; cylinders / sectors
 	mov	word [bp+int_13_di],di	; diskette parameter table pointer
+	mov	byte [bp+int_13_dl],ah	
+
 	jmp	int_13_exit
 
 .no_drives:
@@ -626,22 +643,23 @@ fdc_recalibrate:
 	and	byte [fdc_calib_state],~fdc_irq_flag ; clear IRQ flag
 	call	fdc_send_cmd
 	jc	recal_end		; failure
-	call	fdc_wait_irq		; wait for IRQ
+	;call	fdc_wait_irq		; wait for IRQ
+    call    chk_stat_2              ; Wait for Seek End in ST0 bit 5, already has Sense code in it
 	jc	recal_end		; timeout waiting for interrupt
-	mov	al,08h			; FDC Sense Interrupt Status command
-	mov	cl,1			; 1 byte command
-	call	fdc_send_cmd
-	jc	recal_end		; failure
-	mov	cx,2			; 2 bytes result
-	call	fdc_get_result		; store result
-	jc	recal_end		; failure
-	mov	bx,fdc_ctrl_status
-	mov	ah,fdc_e_seek
-	mov	dl,byte [bx]			; ST0
-	and	dl,60h
-	cmp	dl,60h			; abnormal termination + seek end
-	stc				; indicate error
-	je	recal_end		; failure
+	;mov	al,08h			; FDC Sense Interrupt Status command
+	;mov	cl,1			; 1 byte command
+	;call	fdc_send_cmd
+	;jc	recal_end		; failure
+	;mov	cx,2			; 2 bytes result
+	;call	fdc_get_result		; store result
+	;jc	recal_end		; failure
+	;mov	bx,fdc_ctrl_status
+	;mov	ah,fdc_e_seek
+	;mov	dl,byte [bx]			; ST0
+	;and	dl,60h
+	;cmp	dl,60h			; abnormal termination + seek end
+	;stc				; indicate error
+	;je	recal_end		; failure
 
 	mov	ch,0
 	call	set_cylinder		; set current cylinder to 0
@@ -697,7 +715,10 @@ fdc_seek:
 	jmp	.exit
 
 .do_seek:
+	mov	al, 0xD5		; Seek DL/CH/DH Will output Track/Cylinder to Port 80 with D5
+	out	post_reg,al
 	mov	al,ch			; cylinder
+	out	post_reg,al
 	mov	si,ax			; SI - low = cylinder number
 	mov	al,0Fh			; FDC Seek command
 	mov	ah,dh			; head
@@ -708,7 +729,8 @@ fdc_seek:
 	and	byte [fdc_calib_state],~fdc_irq_flag ; clear IRQ flag
 	call	fdc_send_cmd
 	jc	.set_result		; seek error
-	call	fdc_wait_irq		; wait for IRQ
+;	call	fdc_wait_irq		; wait for IRQ
+    call    chk_stat_2              ; Wait for Seek End in ST0 bit 5
 	jc	.set_result		; timeout waiting for interrupt
 
 	mov	al,08h			; FDC Sense Interrupt Status command
@@ -804,7 +826,7 @@ fdc_motor_on:
 	or	al,dl			; indicate that motor is on
 	mov	byte [fdc_motor_state],al ; update motor state in data area
 	sti
-	or	al,40h			; no reset
+	or	al,40h			; no reset,  note set_fdc_dor rotates right 4 bits 40h=04h!
 	call	set_fdc_dor
 	mov	ax,90FDh
 	int	15h			; call OS hook
@@ -845,7 +867,7 @@ fdc_motor_on:
 .already_on:
 	mov	byte [fdc_motor_state],al ; update motor state (AL) in data area
 	sti
-	or	al,40h			; no reset
+	or	al,40h			; no reset,  note set_fdc_dor rotates right 4 bits 40h=04h!
 	call	set_fdc_dor
 	jmp	.exit
 
@@ -945,8 +967,8 @@ fdc_disk_change:
 ; Input:
 ;	AL = DMA mode byte
 ;		42h - verify (single mode, addr increment, verify, channel 2)
-;		46h - read   (single mode, addr increment, write, channel 2)
-;		4Ah - write  (single mode, addr increment, read, channel 2)
+;		46h - read   (single mode, addr increment, write, channel 2) These are from RAM perspective, read disk via IO, write RAM via DMA
+;		4Ah - write  (single mode, addr increment, read, channel 2) These are from RAM perspective, write disk via IO, read RAM via DMA
 ;	CX = byte count (minus 1)
 ;	ES:BX -> buffer address for DMA operation (BX is from [BP+int_13_bx])
 ; Output:
@@ -957,66 +979,118 @@ fdc_disk_change:
 ; Note:
 ;	Translates ES:BX to DMA page and base address and configures DMAC
 ;-------------------------------------------------------------------------
-fdc_configure_dma:
-	push	dx
-	mov	bx,word [bp+int_13_bx]	; get BX from the stack
-	mov	dx,es			; user's buffer segment
-	rol	dx,1
-	rol	dx,1
-	rol	dx,1
-	rol	dx,1
-	mov	ah,dl			; calculate DMA page number
-	and	ah,0Fh			; AH = page number: bits 19 - 16 of ES
-	and	dl,0F0h			; DX = DMA offset: bits 15 - 0 of ES
-	add	dx,bx			; add user's buffer offset
-	adc	ah,0			; increment page number on overflow
+; fdc_configure_dma:
+	; push	dx
+	; mov	bx,word [bp+int_13_bx]	; get BX from the stack
+	; mov	dx,es			; user's buffer segment
+	; rol	dx,1
+	; rol	dx,1
+	; rol	dx,1
+	; rol	dx,1
+	; mov	ah,dl			; calculate DMA page number
+	; and	ah,0Fh			; AH = page number: bits 19 - 16 of ES
+	; and	dl,0F0h			; DX = DMA offset: bits 15 - 0 of ES
+	; add	dx,bx			; add user's buffer offset
+	; adc	ah,0			; increment page number on overflow
 
-	mov	bx,dx			; check if crossing DMA page boundary:
-	add	bx,cx			;   add DMA buffer address to byte count
-	jc	.dma_boundary		; jump if crossing DMA boundary (64 KiB)
+	; mov	bx,dx			; check if crossing DMA page boundary:
+	; add	bx,cx			;   add DMA buffer address to byte count
+	; jc	.dma_boundary		; jump if crossing DMA boundary (64 KiB)
 
-	cli
-	out	dmac_mode_reg,al	; send DMA mode byte
-	jmp	$+2
-	jmp	$+2
-	out	dmac_ff_reg,al		; clear first/last flip-flop
-	jmp	$+2
-	jmp	$+2
-	mov	al,cl
-	out	dmac_ch2_count_reg,al	; send word count - low byte
-	jmp	$+2
-	jmp	$+2
-	mov	al,ch
-	out	dmac_ch2_count_reg,al	; send word count - high byte
-	jmp	$+2
-	jmp	$+2
-	out	dmac_ff_reg,al		; clear first/last flip-flop
-	jmp	$+2
-	jmp	$+2
-	mov	al,dl
-	out	dmac_ch2_addr_reg,al	; send base address - low byte
-	jmp	$+2
-	jmp	$+2
-	mov	al,dh
-	out	dmac_ch2_addr_reg,al	; send base address - high byte
-	jmp	$+2
-	jmp	$+2
-	mov	al,ah
-	out	dmapage_ch2_reg,al	; channel 2 page register
-	jmp	$+2
-	jmp	$+2
-	mov	al,2
-	out	dmac_mask_reg,al	; enable DMA channel 2
-	sti
-	clc				; CF = 0 - no error
+	; cli
+        ; push ax
 
-.exit:
-	pop	dx
-	ret
+	; mov	al,6
+	; out	dmac_mask_reg,al	; disable DMA channel 2 via mask
+        ; pop ax
+	; jmp	$+2
+	; jmp	$+2
+	; out	dmac_mode_reg,al	; send DMA mode byte
+	; jmp	$+2
+	; jmp	$+2
+        ; ; The Intersil chip still seems to reverse the MSB and LSB of the DMA address despite everything attempted
+        ; ; If we read from the same port then it will reverse the order MSB first then LSB, see if this works
+        ; ; 1 Put read in as last commands to see if this leaves the DMAC in the correct order!
+        ; ; 2 Just change Flip Flip write to Read
+        ; ; 3 Change Flip Flip write to Read AND reverse MSB and LSB writes
+        ; ; Following DMATEST4 nothing much seems to change the behavior with curent physical design 
+        ; ; BUT re-reading registers and repeating appears to work eventually!
 
-.dma_boundary:				; Note: CF is already set
-	mov	ah,fdc_e_boundary
-	jmp	.exit
+; .retry_dma:                             ; When we read registers after setting and not right will return here!
+
+	; out	dmac_ff_reg,al		; clear first/last flip-flop
+	; jmp	$+2
+	; jmp	$+2
+	; mov	al,cl
+	; out	dmac_ch2_count_reg,al	; send word count - low byte
+	; jmp	$+2
+	; jmp	$+2
+	; mov	al,ch
+	; out	dmac_ch2_count_reg,al	; send word count - high byte
+	; jmp	$+2
+	; jmp	$+2
+
+        ; ; Read count back. If different jump to .retry_dma
+        
+	; in	al,dmac_ch2_count_reg	; read count - low byte
+        ; cmp     al, cl
+        ; jne      .retry_dma
+	; jmp	$+2
+	; jmp	$+2
+	; in	al,dmac_ch2_count_reg	; read count - high byte
+        ; cmp     al, ch
+        ; jne      .retry_dma
+
+; .setdmaaddress:
+	; out	dmac_ff_reg,al		; clear first/last flip-flop
+	; jmp	$+2
+	; jmp	$+2
+	; mov	al,dl
+	; out	dmac_ch2_addr_reg,al	; send base address - low byte
+	; jmp	$+2
+	; jmp	$+2
+	; mov	al,dh
+	; out	dmac_ch2_addr_reg,al	; send base address - high byte
+	; jmp	$+2
+	; jmp	$+2
+
+        ; ; Read address back. If different jump to .retry_dma
+        
+	; in	al,dmac_ch2_addr_reg	; read base address - low byte
+        ; cmp     al, dl
+        ; jne      .retry_dma
+	; jmp	$+2
+	; jmp	$+2
+	; in	al,dmac_ch2_addr_reg	; read base address - high byte
+        ; cmp     al, dh
+        ; jne      .retry_dma
+
+	; mov	al,ah
+	; out	dmapage_ch2_reg,al	; channel 2 page register
+	; jmp	$+2
+	; jmp	$+2
+	; mov	al,2
+	; out	dmac_mask_reg,al	; enable DMA channel 2
+
+	; jmp	$+2
+	; jmp	$+2
+        ; ; 1 Put read in as last commands to see if this leaves the DMAC in the correct order!
+; ;        in 	al, dmac_ff_reg         ; This sets the address register order to MSB then LSB when writing and reading - perhaps bug in chip when generating DMA addresses
+; ;       xor     al,al
+; ; 	out	dmac_ff_reg,al		; clear first/last flip-flop - leave in cleared state as seems to get MSB and LSB confused
+; ;	jmp	$+2
+; ;	jmp	$+2
+  
+	; sti
+	; clc				; CF = 0 - no error 
+
+; .exit:
+	; pop	dx
+	; ret
+
+; .dma_boundary:				; Note: CF is already set
+	; mov	ah,fdc_e_boundary
+	; jmp	.exit
 
 ;=========================================================================
 ; fdc_send_cmd - Send a command to FDC
@@ -1094,8 +1168,8 @@ fdc_write:
 .wait_ready:
 	in	al,dx			; read fdc_status_reg
 	test	al,fdc_stat_ready	; exit loop if FDC is ready
-	jnz	.fdc_ready
-	loop	.wait_ready
+	jnz	 .fdc_ready
+	loop	.wait_ready         ; retry until timeout
 	pop	ax
 	mov	ah,fdc_e_timeout	; timeout
 	stc				; indicate error
@@ -1107,6 +1181,8 @@ fdc_write:
 	pop	ax
 	inc	dx			; DX = fdc_data_reg = fdc_status_reg + 1
 	out	dx,al			; write byte
+	mov	cx,2			; >= 12us t_RQM delay (~30us via PIT, CPU-clock independent)
+	call	delay_15us
 	clc				; no error
 
 .exit:
@@ -1153,17 +1229,25 @@ fdc_get_result:
 
 .fdc_ready:
 	and	al,fdc_stat_dir|fdc_stat_dma|fdc_stat_busy
-	test	al,~fdc_stat_busy	; controller finished sending result?
+;	test	al,~fdc_stat_busy	; controller finished sending result?
+	test	al, fdc_stat_busy	; controller finished sending result? This was wrong when stat_busy = 0 then done
+	; stat_busy will be 0 when all results have been returned
 	je	.done
 	cmp	al,fdc_stat_dir|fdc_stat_busy
 	jne	.failure		; invalid FDC status, indicate FDC failure
-	cmp	bx,fdc_ctrl_status+7	; already read 7 bytes?
+	cmp	bx,fdc_ctrl_status+7	; already read 7 bytes? 
 	jnb	.failure		; controller error if so
 	inc	dx			; DX = fdc_data_reg = fdc_status_reg + 1
 	in	al,dx
 	mov	byte [bx],al
 	inc	bx
 	dec	dx			; DX = fdc_status_reg = fdc_data_reg - 1
+
+	push	cx
+	mov	cx,2			; >= 12us t_RQM delay (~30us via PIT, CPU-clock independent)
+	call	delay_15us
+	pop	cx
+
 	jmp	.next_byte
 
 .done:
@@ -1215,6 +1299,8 @@ fdc_read:
 	inc	dx			; DX = fdc_data_reg = fdc_status_reg + 1
 	in	al,dx			; read the byte
 	clc				; no error
+	nop
+	nop
 
 .exit:
 	pop	dx
@@ -1235,16 +1321,16 @@ fdc_read:
 ;-------------------------------------------------------------------------
 fdc_get_error:
 	mov	bx,word [fdc_ctrl_status]
-	test	bl,0C0h			; BL = ST1
+	test	bl,0C0h			; BL = ST1 (Actually ST0 D7 & D6 = 0 Normal Termination)
 	mov	ah,fdc_e_success
 	jz	.exit			; jump if successful completion
-	test	bl,40h			; abnormal termination?
+	test	bl,40h			; abnormal termination? Equipment Check = 1
 	mov	ah,fdc_e_failure
 	jz	.exit
 	test	bh,1			; address mark not found?
 	mov	ah,fdc_e_address
 	jnz	.exit
-	test	bh,2			; disk write protected?
+	test	bh,2			; BH=ST1 disk write protected?
 	mov	ah,fdc_e_wprotect
 	jnz	.exit
 	test	bh,4			; sector not found?
@@ -1256,7 +1342,7 @@ fdc_get_error:
 	test	bh,20H			; CRC error?
 	mov	ah,fdc_e_crc
 	jnz	.exit
-	test	bh,80h			; access after last sector?
+	test	bh,80h			; access after last sector? End of Track
 	mov	ah,fdc_e_notfound
 	jnz	.exit
 	mov	ah,fdc_e_failure	; return FDC failure for other errors
@@ -1277,16 +1363,18 @@ fdc_reset:
 	and	byte [fdc_calib_state],~fdc_irq_flag ; clear IRQ flag
 	and	byte [fdc_motor_state],~fdc_write_flag ; clear the write bit
 	mov	al,byte [fdc_motor_state] ; AL = motor state byte
-	and	al,0BFh			; clear bit 6 - reset
+	and	al,0BFh			; clear bit 6 - reset,  note set_fdc_dor rotates right 4 bits 40h=04h!
 	push	ax			; set_fdc_dor trashes AX, save it
 	call	set_fdc_dor
 	pop	ax
 	mov	cx,3
 	call	delay_15us		; 30-45 us delay
-	or	al,40h			; set bit 6 - no reset
-	call	set_fdc_dor
+	or	al,40h			; set bit 6 - no reset,  note set_fdc_dor rotates right 4 bits 40h=04h!
+	call	set_fdc_dor             ; Note set_fdc_dor now clears DMAIRQ bit
 	sti
-	call	fdc_wait_irq		; wait for IRQ
+;	call	fdc_wait_irq		; wait for IRQ
+    call    chk_stat_results    ; Check for busy flag to be clear or timeout, getting D0 which show RQM, DIO and CB high
+
 	jc	.exit
 	and	byte [fdc_calib_state],~fdc_irq_flag ; clear IRQ flag
 	xor	ah,ah			; no errors
@@ -1346,6 +1434,9 @@ fdc_detect_media:
 	jmp	.exit_set_media
 
 .detect_1440:
+	mov	al, 0xD3		; Detect 1.44MB Media Type
+	out	post_reg,al
+
 	mov	al,0			; try 500 Kbps
 	call	fdc_read_id
 	mov	al,fdc_m_1440
@@ -1373,6 +1464,7 @@ fdc_detect_media:
 	mov	al,fdc_m_try_2880
 
 .exit_set_media:
+ 	out	post_reg,al       ; Log Media State to POST should be 0x17 for 1.44MB HD
 	call	set_media_state		; set media state
 	xor	ah,ah			; AH = 0, CF = 0 - no error
 .exit:
@@ -1416,7 +1508,9 @@ fdc_read_id:
 	and	byte [fdc_calib_state],~fdc_irq_flag ; clear IRQ6 flag
 	call	fdc_send_cmd
 	jc	.error_cmd
-	call	fdc_wait_irq		; wait for IRQ6
+;	call	fdc_wait_irq		; wait for IRQ6
+    call    chk_stat_results    ; Wait for Sense Interrupt Status to return in results phases
+
 	jc	.error_cmd		; timeout waiting for interrupt
 	mov	cl,7
 	call	fdc_get_result		; read result bytes
@@ -1474,60 +1568,66 @@ fdc_set_rate:
 ;	BX = fdc_calib_state
 ;	AL - trashed
 ;-------------------------------------------------------------------------
-fdc_wait_irq:
-	push	cx
-	sti
-	clc
-	mov	ax,9001h
-	int	15h			; call OS hook
-	jc	.timeout
-	mov	bx,fdc_calib_state	; contains IRQ flag
-	xor	cx,cx
+; fdc_wait_irq:
+	; push	cx
+	; sti
+	; clc
+	; mov	ax,9001h
+	; int	15h			; call OS hook
+	; jc	.timeout
+	; mov	bx,fdc_calib_state	; contains IRQ flag
+	; xor	cx,cx
 
-%ifdef AT_DELAY
+; %ifdef AT_DELAY
 
-.zero_loop:
-	test	byte [bx],fdc_irq_flag	; test IRQ flag
-	jnz	.exit			; exit loop if interrupt had occurred
-	in	al,ppi_pb_reg
-	test	al,refresh_flag
-	jz	.zero_loop		; wait 15.09 us
-	loop	.one_loop		; DEC CX; JNZ .one_loop
-	jmp	.timeout
+; .zero_loop:
+	; test	byte [bx],fdc_irq_flag	; test IRQ flag
+	; jnz	.exit			; exit loop if interrupt had occurred
+	; in	al,ppi_pb_reg
+	; test	al,refresh_flag
+	; jz	.zero_loop		; wait 15.09 us
+	; loop	.one_loop		; DEC CX; JNZ .one_loop
+	; jmp	.timeout
 
-.one_loop:
-	test	byte [bx],fdc_irq_flag	; test IRQ flag
-	jnz	.exit			; exit loop if interrupt had occurred
-	in	al,ppi_pb_reg
-	test	al,refresh_flag
-	jnz	.one_loop		; wait 15.09 us
-	loop	.zero_loop		; DEC CX; JNZ .zero_loop
+; .one_loop:
+	; test	byte [bx],fdc_irq_flag	; test IRQ flag
+	; jnz	.exit			; exit loop if interrupt had occurred
+	; in	al,ppi_pb_reg
+	; test	al,refresh_flag
+	; jnz	.one_loop		; wait 15.09 us
+	; loop	.zero_loop		; DEC CX; JNZ .zero_loop
 
-%else ; AT_DELAY
+; %else ; AT_DELAY
 
-.1:
-	; wait 38.13 us (Intel 8088 CPU running on 4.77 MHz)
-	mov	al,10
-.2:
-	test	byte [bx],fdc_irq_flag	; test IRQ flag
-	jnz	.exit			; exit loop if interrupt had occurred
-	dec	al
-	jnz	.2
-	loop	.1
+; .1:
+	; ; wait 38.13 us (Intel 8088 CPU running on 4.77 MHz)
+	; mov	al,10
+; .2:
+	; test	byte [bx],fdc_irq_flag	; test IRQ flag
+	; jnz	.exit			; exit loop if interrupt had occurred
+	; dec	al
+	; jnz	.2
+	; loop	.1
 
-%endif ; AT_DELAY
+; %endif ; AT_DELAY
 
-.timeout:
-	mov	ah,fdc_e_timeout	; timeout
-	stc
-	pop	cx
-	ret
+; .timeout:
+	; mov	ah,fdc_e_timeout	; timeout
+	; mov	al, 0xDD		; IRQ timeout
+	; out	post_reg,al
+	; mov	al,fdc_e_timeout	; timeout 80
+	; out	post_reg,al
+	; stc
+	; pop	cx
+	; ret
 
-.exit:
-	and	byte [bx],~fdc_irq_flag	; clear IRQ flag
-	xor	ah,ah			; AH = 0, CF = 0 - no error
-	pop	cx
-	ret
+; .exit:
+	; mov	al, 0xDA		; IRQ Exit
+	; out	post_reg,al
+	; and	byte [bx],~fdc_irq_flag	; clear IRQ flag
+	; xor	ah,ah			; AH = 0, CF = 0 - no error
+	; pop	cx
+	; ret
 
 ;=========================================================================
 ; set_fdc_dor - set FDC Digital Output Register - DOR
@@ -1541,7 +1641,8 @@ set_fdc_dor:
 	ror	al,1
 	ror	al,1
 	ror	al,1
-	or	al,08h			; DMA+IRQ enabled
+;	or	al,08h			; DMA+IRQ enabled, now DMA Disabled for BBPC
+    and     al,77h                  ; Clear Mode Bit 7 and Bit 3 DMA+IRQ on WD37C65C
 	mov	dx,fdc_dor_reg		; get digital output register address
 	out	dx,al			; send the state to FDC
 	ret
@@ -1738,3 +1839,386 @@ print_floppy:
 	pop	si
 	pop	ax
 	ret
+;=========================================================================
+; CHK_STAT_RESULTS based on _2 from PC-Jr BIOS with mods for Xi-8088 for handling interrupt
+; process without IRQ6 being enabled and DMA disabled
+; THIS ROUTINE WAITS FOR BUSY FLAG TO BE ZERO BIT 4 OF STATUS
+; THIS MEANS EXECUTION MODE HAS FINISHED AND NOW IN RESULTS MODE
+; NOTE THAT WHEN REPLACING INTERRUPTS THAT RQM and DIO checks do not include FDC Busy
+; THE INTERRUPT IS WAITED FOR, THE INTERRUPT STATUS SENSED,
+; AND THE RESULT RETURNED TO THE CALLER
+; NONE
+; CY = 0 SUCCESS
+; CY = 1 FAILURE -- ERROR IS IN DISKETTE-STATUS
+; (AX) DESTROYED
+; INPUT
+; OUTPUT
+;-------------------------------------------------------------------------
+
+
+ chk_stat_results:
+		  push	  bx                     ; SAVE REGISTERS
+		  push    dx
+		  xor	  bx, bx                 ; NUMBER OF STATUS POLLS TO ISSUE BEFORE TIMEOUT
+          mov	  dx,fdc_status_reg
+ 
+ .check_status:		  
+		  in	  al,dx		
+		  test	  al, fdc_exec_mode
+		  jz	  .exec_clear            ; Execution Mode flag clear so return 
+
+ .dec_counter:			  
+		  dec	  bx                     ; DEC LOOP COUNTER
+		  jnz	  short	.check_status    ; DO ANOTHER LOOP
+		  or	  byte [fdc_last_error], fdc_e_timeout ; Add the timeout bit to FDC Error 
+ .seterror:					  
+		  stc                            ; RETURN ERROR INDICATION FOR CALLER
+ 
+ .exec_clear:					  
+		  pop	  dx					  
+		  pop	  bx                     ; RESTORE REGISTERS
+		  ret
+
+
+
+;=========================================================================
+; CHK_STAT_2 from PC-Jr BIOS with mods for Xi-8088 for handling interrupt
+; process without IRQ6 being enabled and DMA disabled
+; THIS ROUTINE HANDLES THE INTERRUPT RECEIVED AFTER
+; A RECALIBRATE, SEEK, OR RESET TO THE ADAPTER
+; THE INTERRUPT IS WAITED FOR, THE INTERRUPT STATUS SENSED,
+; AND THE RESULT RETURNED TO THE CALLER
+; NONE
+; CY = 0 SUCCESS
+; CY = 1 FAILURE -- ERROR IS IN DISKETTE-STATUS
+; (AX) DESTROYED
+; INPUT
+; OUTPUT
+;-------------------------------------------------------------------------
+
+
+ chk_stat_2:
+ 		  push	  bx                     ; SAVE REGISTERS
+		  xor	  bx, bx                 ; NUMBER OF SENSE INTERRUPTS TO ISSUE
+
+ j33_2:				  
+		  mov	  al, 08h                ; SENSE INTERUPT STATUS
+		  call	  fdc_write              ; ISSUE SENSE INTERUPT STATUS
+		  call	  fdc_get_result
+		  jc	  short	j35              ; NEC TIME OUT, FLAGS SET IN RESULTS
+		  mov	  al, [fdc_ctrl_status]  ; GET STATUS ST0
+		  test	  al, 20h                ; IS SEEK OR RECAL OPERATION DONE ST0 Seek End D5 0x20
+		  jnz	  short	j35_1            ; JUMP IF EXECUTION OF SEEK OR RECAL DONE
+ j33_3:				  
+		  dec	  bx                     ; DEC LOOP COUNTER
+		  jnz	  short	j33_2            ; DO ANOTHER LOOP
+		  or	  byte [fdc_last_error], fdc_e_timeout ; Add the time out bit to FDC Error 
+ j34:					  
+		  stc                            ; RETURN ERROR INDICATION FOR CALLER
+ j35:					  
+					  
+		  pop	  bx                     ; RESTORE REGISTERS
+		  ret
+ j35_1:				                 ; SEEK END HAS OCCURED, CHECK FOR NORMAL TERMINATION
+		  and	  al, 0C0h               ; MASK NORMAL TERMINATION BITS ST0 D7 & D6 dont have constants yet!
+		  jz	  short j35              ; JUMP IF NORMAL TERMINATION
+		  or	  byte [fdc_last_error], fdc_e_seek ;  Add the seek error bit to FDC Error
+		  jmp	  short	j34
+ 
+    ; fdc_last_error	equ	41h	; DISKETTE-STATUS byte - status of last diskette operation
+    ; fdc_ctrl_status	equ	42h	; NEC-STATUS byte[7] - FDC status bytes
+
+    ; FDC status register bits
+    ; fdc_stat_ready	equ	80h		; 1 = FDC is ready to send / receive
+    ; fdc_stat_dir	equ	40h		; 0 = CPU -> FDC; 1 = FDC -> CPU
+    ; fdc_stat_dma	equ	20h		; 1 = DMA and IRQ enabled
+    ; fdc_stat_busy	equ	10h		; 1 = FDC is busy
+
+;=========================================================================
+; BOUND_SETUP
+; THIS ROUTINE SETS UP BUFFER ADDRESSING FOR READ/WRITE/VERIFY
+; OPERATIONS
+; INPUT
+;   ES HAS ORIGINAL BUFFER SEGMENT VALUE
+;   BP POINTS AT BASE OF SAVED PARMETERS ON STACK
+;   ES HAS SEGMENT WHICH WILL ALLOW 64K ACCESS THE
+;   COMBINATION ES:DI AND DS:SI POINT TO THE BUFFER THIS
+;   CALCULATED ADDRESS WILL ALWAYS ACCESS 64K OF MEMORY
+;   BX DESTOYED (or you could say adjusted for new ES value!)
+; OUTPUT
+;-------------------------------------------------------------------------
+
+bound_setup:
+		  push	  cx                 ; SAVE REGISTERS
+		  mov	  bx, [bp+int_13_bx] ; GET OFFSET OF BUFFER FROM STACK
+		  push	  bx                 ; SAVE OFFSET TEMPORARILY
+		  mov	  cl, 4              ; SHIFT COUNT
+		  shr	  bx, cl             ; SHIFT OFFSET FOR NEW SEGMENT VALUE
+		  mov	  cx, es             ; PUT ES IN REGISTER SUITABLE FOR ADDING TO
+		  add	  cx, bx             ; GET NEW VALUE FOR ES
+		  mov	  es, cx             ; UPDATE THE ES REGISTER
+		  pop	  bx                 ; RECOVER ORIGINAL OFFSET
+		  and	  bx, 0Fh            ; NEW OFFSET
+		  mov	  si, bx             ; DS:SI POINT AT BUFFER
+		  mov	  di, bx             ; ES:DI POINT AT BUFFER
+		  pop	  cx                 ; 
+		  ret                        ;
+;=========================================================================
+; THIS SUBROUTINE SETS DS TO POINT TO THE BIOS DATA AREA
+; INPUT NONE , OUTPUT DS IS SET
+;-------------------------------------------------------------------------
+
+dss:
+		  push	  ax
+		  mov	  ax, 40h ; BIOS Data aread {0x0040:0000] or 0x00400
+		  mov	  ds, ax
+		  pop	  ax
+		  ret
+
+;=========================================================================
+; NUM_TRANS
+; THIS ROUTINE CALCULATES THE NUMBER OF SECTORS THAT
+; WERE ACTUALLY TRANSFERRED TO/FROM THE DISKETTE
+; INPUT
+;    (CH) = CYLINDER OF OPERATION
+;    (CL) = START SECTOR OF OPERATION
+; OUTPUT
+;    (AL) = NUMBER ACTUALLY TRANSFERRED
+; NO OTHER REGISTERS MODIFIED
+;-------------------------------------------------------------------------
+
+num_trans:
+          push    ds
+		  push    si
+		  mov	  al, ds:fdc_ctrl_status+3  ; GET CYLINDER ENDED UP ON
+		  cmp	  al, [bp+int_13_ch]        ; SAME CYLINDER/TRACK COUNT AS WE STARTED? NOTE PCJR BP Offsets are different from XI BIOS
+		  mov	  al, ds:fdc_ctrl_status+5  ; GET ENDING SECTOR
+		  jz	  short	j45                 ; IF ON SAME CYL, THEN NO ADJUST
+		  ;mov	  bl, 8                     ; Get EOT Tracks per sector, byte 4 in parameter table in ah
+		  ;call	  get_parm???               ; The PC Jr doubles the parameter and if bit 1 is set sends to the FDC
+		                                    ; We just need sectors per track from the INT 1E Disk Parameter table
+		  lds	  si,[1Eh*4]		        ; DS:SI -> INT 1Eh Disk Parameter Table Vector now in DS and si
+		  mov	  ah,byte [si+4]		    ; Get sectors per track
+		  mov	  al, ah                    ; Into al
+j45:
+		  inc	  al                        ; USE EOT+l FOR CALCULATION
+		  sub	  al, [bp+int_13_cl]        ; SUBTRACT START SECTOR FROM END SECTOR
+		  ;mov	  [bp+0Eh], al              ; Check what this is??? Is used as temporary variable on stack, value is in AL anyway
+		  pop     si
+		  pop     ds
+		  ret
+
+; ------------------------------------------------------
+; rw_opn
+;	 this routine performs read/write/verify operation
+;    Based on PC-Jr BIOS with all steps already taken
+;    care of removed and simplified.
+; Note jnn_m: labels match PC Jr BIOS for cross reference
+; ------------------------------------------------------
+rw_opn:
+
+;********* BBPC This is where we need to start Non DMA code in BBPC - uses CX for address to jump to handle FDC data *****************
+;----- initialize cx for jump	after last parameter is	passed to nec
+		  push	  es					  ; Need to save this as seems to break checksum check and perhaps DOS
+		  mov	  al, [bp+int_13_ah]	  ; retreive command parameter
+		  test	  al, 1		              ; is this and	odd numbered function write=3, read=2, verify=4
+		  jz	  short	j16_1	          ; jump if not odd numbered
+		  mov	  cx, write_loop
+		  jmp	  short	j16_3
+j16_1:
+		  cmp	  al, 2		              ; is this a read?
+		  jnz	  short	j16_2	          ; jump if verify
+		  mov	  cx, read_loop
+		  jmp	  short	j16_3
+j16_2:
+		  mov	  cx, verify_loop
+j16_3:		  
+          mov     dx, fdc_status_reg ; Load IO Port for FDC Status port (0x03F4)
+		  cld
+
+		  ; call	  disable	  ; disable all	interrupts
+		  cli                 ; For now we don't need to worry about watch dog timer IRQ6 or Timer 0
+          call    bound_setup ; This will adjust es:bx to give a 64K page, was called by disable
+		  push	  es          ; es:bx will have modified values for 64K range in bx
+		  pop	  ds		  ; initialize ds for write
+		  jmp	  cx		  ; jump to appropriate	r/w/v loop
+
+;----------------------------------------------------------------
+;***note***
+;	   data	is transferred using polling algorithms. these loops
+;	   transfer a data byte	at a time while	polling	FDC for
+;	   next	data byte and completion status
+;----------------------------------------------------------------
+verify_loop:
+          ; cx was used for address to jmp to so use ch as fdc_exec_mode and cl as fdc_stat_ready
+		  ; register/register tests are 3 clocks, register immediate are 5 clocks!
+		  mov	  cx, fdc_exec_mode * 256 + fdc_stat_ready
+		                             ; 0x80 less than 80 then will read status as not ready, Equal will be exec_mode=0
+		  mov	  bx, j22_2          ; jmp to register is a few clock cycles faster
+verify_loop1:
+		  in	  al, dx	         ; read master status register
+		  test	  al, ch		     ; has FDC entered execution phase yet?
+		  jz	  short	verify_loop1 ; no, continue sampling
+j22_2:
+		  test	  al, cl			 ; fdc_stat_ready is data ready? (RQM)
+		  jnz	  short	j22_4	     ; jump if data transfer is ready
+		  in	  al, dx	         ; read status	port
+		  test	  al, ch			 ; are we done? In results mode if = 0
+		  jnz	  short	j22_2	     ; jump if more transfers = 1
+		  jmp	  short	op_end	     ; transfer done
+j22_4:
+		  inc	  dx		         ; point at FDC data register (0x03F5)
+		  in	  al, dx	         ; read data
+		  dec	  dx		         ; point at FDC status register (0x03F4)
+		  in	  al, dx	         ; read status	port
+		  test	  al, ch  ; are we done? In results mode if = 0
+		  jnz	  short	j22_2	     ; continue
+		  jmp	  short	op_end	     ; we are done
+;------ read operation
+read_loop:
+          ; cx was used for address to jmp to so use ch as fdc_exec_mode and cl as fdc_stat_ready
+		  ; register/register tests are 3 clocks, register immediate are 5 clocks!
+		  mov	  cx, fdc_exec_mode * 256 + fdc_stat_ready
+		                             ; 0x80 less than 80 then will read status as not ready, Equal will be exec_mode=0
+		  mov	  bx, read_loop2     ; jmp to register is a few clock cycles faster
+read_loop1:
+		  in	  al, dx	         ; read master status register
+		  test	  al, ch             ; fdc_exec_mode has FDC entered execution phase yet?
+		  jz	  short	read_loop1   ; has not started execution phase yet check again
+		  jmp     short exec_start   ; Don't re-read status when exec mode starts otherwise we miss firstbyte
+j22_5:
+		  in	  al, dx	         ; read status port
+exec_start:
+		  test	  al, cl             ; fdc_stat_ready is data ready? (RQM)
+		  jz	  short j22_5 	     ; re-test status if not ready
+first_read:                          ; For first read we won't check completion of exec mode		  
+		  inc	  dx		         ; point at FDC data register (0x03F5)
+		  in	  al, dx	         ; read data from FDC
+		  stosb			             ; transfer data to memory using ES:DI (set in bound_setup)
+		  dec	  dx		         ; point at FDC status register (0x03F4)
+		  add	 ch, cl				 ; Add the flags together in ch for TEST using Sign flag on D7
+
+read_loop2:                          ; Second byte onwards check 
+		  in	  al, dx	         ; read status port
+		  test	  al, ch             ; Test with A0 Ready + Exec Mode if zero then finished reading requested sectors
+		  jz	  short	op_end       ; Ready=0 AND Exec_Mode=0 so results mode
+		  jns	  short read_loop2   ; Jump Not Sign as if D7 (ready) is 1 then SF=1, SF=0 re-test status if not ready
+
+		  inc	  dx		         ; point at FDC data register (0x03F5)
+		  in	  al, dx	         ; read data from FDC
+		  stosb			             ; transfer data to memory using ES:DI (set in bound_setup)
+		  dec	  dx		         ; point at FDC status register (0x03F4)
+		  jmp	  bx                 ; bx=read_loop2 continue with read operation
+
+
+
+;------ write	and format operation
+write_loop:
+          ; cx was used for address to jmp to so use ch as fdc_exec_mode and cl as fdc_stat_ready
+		  ; register/register tests are 3 clocks, register immediate are 5 clocks!
+		  mov	  ch, fdc_exec_mode
+		  mov	  cl, fdc_exec_mode + fdc_stat_ready
+		                             ; 0x80 less than 80 then will read status as not ready, Equal will be exec_mode=0
+		  mov	  bx, j22_7          ; jmp to register is a few clock cycles faster
+
+write_loop1:
+		  in	  al, dx	         ; read master status register
+		  test	  al, ch             ; fdc_exec_mode has FDC entered execution phase yet?
+		  jz	  short	write_loop1  ; no, continue looping
+j22_7:
+		  in	  al, dx	         ; read status port
+		  test	  al, cl	         ; is the FDC still in execution phase or ready sign not set if not ready?
+		  jz	  short	op_end	     ; jump if execution phase is done
+		  jns	  short	j22_7	     ; Jump Not Sign as if D7 (ready) is 1 then SF=1, SF=0 re-test status if not ready
+		  inc	  dx		         ; point at data register
+		  lodsb			             ; transfer byte to FDC from memory using DS:SI (set in bound_setup)
+		  out	  dx, al	         ; write the byte on the diskette
+		  dec	  dx		         ; point at the status register (0x03F4)
+		  jmp	  bx	             ; continue with write (or format??)
+;------ transfer process is over
+op_end:
+		  call	  dss
+		  ;call	  enable
+		  pop	  es			     ; We have finished with ES now
+		  sti
+j17:
+		  jb	  short	j20_rw_err
+		  call	  fdc_get_result
+		  jb	  short	j20_rw_err
+;------ check	the results returned by	the controller
+		  cld
+		  mov	  si, fdc_ctrl_status ; Point to FDC Status bytes set by results
+		  lodsb                       ; Load Status ST0
+		  and	  al, 0C0h            ; Test for Normal Termination D7=0 & D6=0
+		  jz	  short	j22
+		  cmp	  al, 40h             ; D6=1 Indicates command not completed sucessfully
+		  jnz	  short	j18_rw_nec_fail
+;----------------------------------------------------------------
+;***note***
+;	  the current system configuration has no DMA. in order	to
+;	  stop the FDC an eot must be passed to	force the FDC to halt.
+;	  therefore, the status	returned by the	FDC will always	show
+;	  an eot error.	If this	is the only error returned and the
+;	  number of sectors transferred	equals the number sectors
+;	  requested in this interrupt call then	the operatlon has
+;	  completed successfully. If an	eot error is returned and the
+;	  requested number of sectors is not the number	of sectors
+;	  transferred then the error is	legitimate. When the eot error
+;	  is invalid the status	bytes returned are updated to
+;	  reflect the status of	the operation as if DMA had been present
+;	  Not EOT is represented by End of Cylinder D7 in ST1
+;----------------------------------------------------------------
+
+		  lodsb			             ; get Status ST1
+		  cmp	  al, 80h            ; D7 End of Cylinder - is this the only error?
+		  jz	  short	j21_1	     ; normal termination,	no error
+		  shl	  al, 1		         ; not eot error, bypass error bits
+		  shl	  al, 1
+		  shl	  al, 1		         ; test for crc error D5
+		  mov	  ah, fdc_e_crc
+		  jb	  short	j19_rw_fail  ; rw_fail
+		  shl	  al, 1		         ; test for DMA overrun D4
+		  mov	  ah, fdc_e_dma
+		  jb	  short	j19_rw_fail  ; rw_fail
+		  shl	  al, 1
+		  shl	  al, 1		         ; test for record not found D2
+		  mov	  ah, fdc_e_notfound
+		  jb	  short	j19_rw_fail  ; rw_fail
+		  shl	  al, 1
+		  shl	  al, 1		         ; test missing address mark D0
+		  mov	  ah, fdc_e_address
+		  jb	  short	j19_rw_fail  ; rw_fail
+;------ FDC must have failed
+j18_rw_nec_fail:
+		  mov	  ah, fdc_e_failure  ; rw-nec-fail
+j19_rw_fail:
+
+		  or	  [ds:fdc_last_error], ah ; Set error bits in FDC error status
+		  call	  num_trans	         ; how many were really transferred
+j20_rw_err:
+          stc                        ; Need to indicate error, ah has error No.
+		  ret			             ; return to caller
+;------ operation was	successful
+j21_1:
+		  mov	  bl, [bp+int_13_cl]	     ; get number of sectors pass from stack  - int_13_cl PC Jr has different offsets to BP!
+		  call	  num_trans	         ; how many got moved, al contains number of sectors
+		  cmp	  bl, al             ; number requested == number of actually transferred ?
+		  jz	  short	j21_2	     ; transfer successful
+;------ operation attempted to access data past eot. this is a real error
+
+		  or	  byte [ds:fdc_last_error], fdc_e_notfound ; record	not found
+		  mov	  byte [ds:fdc_ctrl_status+1], fdc_e_timeout ; ST1 gets correct value
+		  stc
+		  ret
+j21_2:
+		  xor	  ah, ah	         ; clear ah for FDC_status update (was ax but al has sector count in it)
+		  xor	  si, si             ; index to FDC status array
+		  mov	  [si+fdc_ctrl_status], ah ; zero out byte, ST0
+		  inc	  si		         ; point index at second byte
+		  mov	  [si+fdc_ctrl_status], ah ; zero out byte, ST1
+		  jmp	  short	j21_3_opn_ok
+j22:
+		  call	  num_trans
+j21_3_opn_ok:
+		  xor	  ah, ah	  ; no errors
+		  ret

@@ -217,6 +217,18 @@ int_13_fn03:
 int_13_fn04:
 	cmp	byte [bp+int_13_al],0	; number of sectors must be non zero
 	je	.invalid_request
+  push ax ; al has drive type at entry!
+	mov	al, 0xEE		; Send Read disk command and Cylinder, Sector, Head, Sector Count
+	out	post_reg,al
+  mov al, ch
+	out	post_reg,al
+  mov al, cl
+	out	post_reg,al
+  mov al, dh
+	out	post_reg,al
+  mov al, byte [bp+int_13_al] ; restore al sector count
+	out	post_reg,al
+  pop ax  ; restore drive type to al
 
 	call	get_media_state		; BL = media state
 
@@ -280,7 +292,7 @@ int_13_fn04:
 	mov	ah,0AFh			; 0AFh - specify byte 0 for 2.88M
 
 .fdc_send_specify_cmd:
-	mov	si,2			; specify byte 1
+	mov	si,0x03			; specify byte 1 updated to 03 to disable DMA, values above not used!
 	mov	cl,3			; 3 bytes command
 	call	fdc_send_cmd
 	jc	.error_end_io		; jump if failed to send command
@@ -305,22 +317,30 @@ int_13_fn04:
 	dec	ax			; minus one byte
 	mov	cx,ax			; ...count for DMA
 
+;	AH = function
+;		02h - read
+;		03h - write
+;		04h - verify
+; Note Read Floppy disk via I/O requires DMA Write to RAM!
 	mov	ah,byte [bp+int_13_ah]	; AH = function
-	mov	al,46h			; DMA mode byte for read, channel 2
+	mov	al,46h			; DMA mode byte for read, channel 2 - Actually 01 Single Mode 00  Inc Auto Disable 01 Write 10 Channel 2
 	cmp	ah,02h			; read function?
 	je	.configure_dma		; jump if read function
-	mov	al,4Ah			; DMA mode byte for write, channel 2
+	mov	al,4Ah			; DMA mode byte for write, channel 2 - Actually 01 Single Mode 00  Inc Auto Disable 10 Read 10 Channel 2
 	cmp	ah,03h			; write function?
 	je	.configure_dma		; jump if write function
-	mov	al,42h			; DMA mode byte for verify, channel 2
+	mov	al,42h			; DMA mode byte for verify, channel 2 - Actually 01 Single Mode 00  Inc Auto Disable 00 Verify 10 Channel 2
 
 .configure_dma:
-	call	fdc_configure_dma
+	;call	fdc_configure_dma   ; Disable DMA for BBPC
 	mov	cx,word [bp+int_13_cx]	; restore parameters
 	jc	.error_end_io		; jump if DMA boundry crossed
 
 	call 	fdc_seek		; seek drive DL to cylinder CH, head DH
 	jc	.error_fdc_get_result	; jump if seek failed
+
+	mov	al, 0xD6		; Returned from Seek
+	out	post_reg,al
 
 	push	ds
 	xor	si,si
@@ -350,6 +370,9 @@ int_13_fn04:
 	mov	bh,2Ah			; read / write gap for 360K and 720K drv
 	
 .gap_set:
+	mov	al, 0xD7		; About to send command
+	out	post_reg,al
+
 	mov	dh,byte [bp+int_13_dh]	; restore DH
 	mov	al,byte [bp+int_13_ch]	; cylinder
 	mov	ah,dh			; head
@@ -358,29 +381,59 @@ int_13_fn04:
 	shl	ah,1
 	shl	ah,1
 	or	ah,byte [bp+int_13_dl]	; FDC command byte 1 (head & drive)
-	mov	al,0E6h			; FDC Read command
+;	mov	al,0E6h			; FDC Read command  D7-MT D6-MF D5-SK D4-0 MultiTrack MFM Skip deleted
+	mov	al,046h			; FDC Read command  D7-MT=0 D6-MF=1 D5-SK=0 D4-0 No MultiTrack, MFM No Skip deleted like PCJr
 	cmp	byte [bp+int_13_ah],3	; write function?
 	jne	.send_command		; jump if not write 
-	mov	al,0C5h			; FDC Write command
+;	mov	al,0C5h			; FDC Write command D7-MT D6-MF D5-0 D4-0 MultiTrack MFM 
+	mov	al,045h			; FDC Write command D7-MT=0 D6-MF D5-0 D4-0 No MultiTrack MFM for Non DMA
+
 
 .send_command:
+;	Since the DMA controller is not stopping the FDC via TC/EOP
+;	Then we need to set the End of Track EOT to the last sector requested
+;	By default this would be 0x12 (18 dec) for 1.44MB drives
+;	We then have to handle the expected EOT error later
+;	AL = number of sectors to read / write / verify (must be nonzero)
+;	CL = sector number
+;   BL is Sectors Per Track for EOT Parameter
+;   This needs to be sector + number sectors - 1 as per PCJr for Non DMA Operation
+	mov bl, cl          ; cl was copy of first sector No above before saving in di
+	add bl, byte [bp+int_13_al] ; Add number of sectors requested
+	dec bl              ; Subtract 1 for example request boot sector 1 length 1 results in EOT of 1
+	
 	mov	cl,9			; 9 bytes command
 	and	byte [fdc_calib_state],~fdc_irq_flag ; wait for IRQ
 	call	fdc_send_cmd
 	jc	.error_fdc_get_result	; jump if failed to send command
-	call	fdc_wait_irq
-	jc	.error_fdc_get_result
-	mov	cl,7
-	call	fdc_get_result		; read result bytes
+
+	; The largest changes for BBPC to disable DMA are here
+	; Rather than poll IRQ6 waiting for DMA and FD controllers to finish
+	; We need to use Programmed IO to poll the FDC and read/write data to RAM via CPU
+	; Based on parts of the PC-Jr rw_opn routine which performs read/write/verify operation
+	; We are assuming we are not using timer for missing system clock interrupts and no watchdog hardware
+	
+;	call	fdc_wait_irq ; This trashes al, Carry Set if no Interrrupt and timed out, ah=80
+    call rw_opn  ; Calls a heavily modified version of PC-Jr rw_opn procedure and calls fdc_get_result and does similar to fdc_get_error error in ah
+	
+	;jc	.error_fdc_get_result
+  
+	;mov	cl,7
+	;call	fdc_get_result		; read result bytes
 	jc	.error_end_io
 
-	call	fdc_get_error
+	;call	fdc_get_error
 
 	mov	ch,byte [bp+int_13_ch]	; CH = cylinder
 ;	mov	dh,byte [bp+int_13_dh]	; DH = head
 					; Optimization: DH is preserved
 	call	fdc_end_io		; return number of last sector in BL
+	mov	al, 0xD9		; rw_opn returned and last sector
+	out	post_reg,al
+
 	mov	al,bl			; AL = last transferred sector
+	out	post_reg,al ; Output to POST last sector transferred
+
 	sub	al,byte [bp+int_13_cl]	; minus the first sector
 
 .zero_sectors:
@@ -398,7 +451,11 @@ int_13_fn04:
 .error_fdc_get_result:
 	mov	cl,7
 	push	ax
+	mov	al, 0xDE		; Error get result (seek Failed?)
+	out	post_reg,al
 	call	fdc_get_result		; read result bytes
+	mov	al, ah		; Get error 20 or 80 from get result
+	out	post_reg,al
 	pop	ax
 
 .error_end_io:
@@ -456,8 +513,8 @@ int_13_fn05:
 	shl	cx,1
 	dec	cx	 		; minus one byte...
 	mov	al,4Ah			; DMA mode byte for write, channel 2
-	call	fdc_configure_dma
-	jc	.error_end_io		; DMA boundry crossed
+	;call	fdc_configure_dma
+	;jc	.error_end_io		; DMA boundry crossed
 
 	mov	ah,dh
 	shl	ah,1
@@ -468,12 +525,15 @@ int_13_fn05:
 	and	byte [fdc_calib_state],~fdc_irq_flag ; wait for IRQ
 	call	fdc_send_cmd
 	jc	.exit_end_io		; jump if failed to send command
-	call	fdc_wait_irq
+
+;	call	fdc_wait_irq
+    call rw_opn                 ; Need to check 
 	jc	.exit_end_io
-	mov	cl,7
-	call	fdc_get_result		; read result bytes
-	jc	.exit_end_io
-	call	fdc_get_error		; get error code
+
+	;mov	cl,7                ; rw_opn does calls to fdc_get_result and does same as fdc_get_error, leave error in ah
+	;call	fdc_get_result		; read result bytes
+	;jc	.exit_end_io
+	;call	fdc_get_error		; get error code
 
 .exit_end_io:
 	call	fdc_end_io
@@ -546,6 +606,10 @@ int_0E:
 ; Byte B: number of cylinders minus one
 ; Byte C: transfer rate (in bits 7 - 6)
 ;-------------------------------------------------------------------------
+; BBPC disable DMA, Note the Byte 1 of Specify (02h) should be 03h to disable DMA
+; BUT we overrride this in the Send-Specify routine so disks should still be compatible 
+; on other PCs. No need to change here with the change above
+
 media_360_in_360:
 	db	0DFh, 02h, 25h, 02h, 09h, 2Ah, 0FFh, 50h, 0F6h, 0Fh, 08h
 	db	27h, 80h
@@ -568,8 +632,11 @@ media_2880:
 ;=========================================================================
 ; Disk parameter table for IBM compatibility
 ; Using 2.88M disk as it has maximal number of cylinders and sectors
+; DH Now uses 1440 values
 ;-------------------------------------------------------------------------
 	setloc	0EFC7h
 int_1E:
-	db	0AFh, 02h, 25h, 02h, 24h, 1Bh, 0FFh, 50h, 0F6h, 0Fh, 08h
-;	db	4Fh, 0C0h
+; 	db	0AFh, 02h, 25h, 02h, 24h, 1Bh, 0FFh, 50h, 0F6h, 0Fh, 08h
+; ; db	4Fh, 0C0h
+	db	0BFh, 02h, 25h, 02h, 12h, 1Bh, 0FFh, 6Ch, 0F6h, 0Fh, 08h
+	db	4Fh, 00h

@@ -63,7 +63,7 @@
 ;	F000:FFF5	ROM Date in ASCII "MM/DD/YY" Format (8 Characters)
 ;	F000:FFFE	System Model (0xFC - AT, 0xFE - XT)
 
-	cpu	8086
+	cpu	186
 
 %include "macro.inc"
 %include "config.inc"
@@ -705,7 +705,8 @@ EXWB    equ 0xFFED
 
 TCKS    equ 0xFFF0
 SBCR    equ 0xFFF1
-
+RFCR    equ 0xFFF2
+WMB		equ 0xFFF4
 WCY1    equ 0xFFF5
 
 SCTL    equ 0xFFF7
@@ -733,7 +734,7 @@ init_v50:
     mov dx, OPHA
     out dx, al
 
-	mov al, 0x07	; Enable ICU, DMAU, TCU
+	mov al, 0x06	; Enable ICU, TCU, NO DMA
     mov dx, OPSEL
     out dx, al
 
@@ -749,12 +750,21 @@ init_v50:
     mov dx, TULA
     out dx, al
 
-	mov al, 0x14
+	mov al, 0x1C
     mov dx, TCKS
 	out dx, al
 
-	xor	al,al
-	out	ppi_pb_reg,al
+	mov al, 0x00 ; No additional division
+    mov dx, EXWB
+	out dx, al
+
+	mov al, 0x70 ; LMB = 512k, UMB = 32k
+    mov dx, WMB
+	out dx, al
+
+	mov al, 0x04 ; One WS in RAM above 512k, 0 everywhere else
+    mov dx, WCY1
+	out dx, al
 
 	jmp	post_init_v50
 %endif
@@ -1387,8 +1397,8 @@ config_table:
 	dw	.size			; bytes 0 and 1: size of the table
 .bytes:
 	db	MODEL_BYTE		; byte 2: model
-	db	00h			; byte 3: submodel = 0
-	db	00h			; byte 4: release = 0
+	db	MODEL_SUB_BYTE  ; byte 3: submodel = 0 added as parameter from config.inc defaults to 00
+	db	00h			    ; byte 4: release = 0
 %ifdef SECOND_PIC
 %ifdef AT_RTC
 	db	01110000b		; byte 5: feature byte 1
@@ -1460,7 +1470,7 @@ detect_rom_ext:
 	in	al,pic1_reg1		; get IMR (option ROMs may trash it)
 	push	ax			; save it
 	mov	dx,0C800h
-	mov	bx,0F800h
+	mov	bx,0FC00h
 %ifdef BIOS_SETUP
 	call	get_config_a
 	test	al,nvram_ext_scan
