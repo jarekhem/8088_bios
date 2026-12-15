@@ -342,6 +342,11 @@ int_13_fn04:
 	mov	al, 0xD6		; Returned from Seek
 	out	post_reg,al
 
+	mov	ax,1			; allow 1 internal retry on ST1_OR (08h overrun)
+	push	ax
+.retry_io:
+	mov	cx,word [bp+int_13_cx]	; restore CX (cylinder/sector) on retry
+
 	push	ds
 	xor	si,si
 	mov	ds,si
@@ -405,7 +410,7 @@ int_13_fn04:
 	mov	cl,9			; 9 bytes command
 	and	byte [fdc_calib_state],~fdc_irq_flag ; wait for IRQ
 	call	fdc_send_cmd
-	jc	.error_fdc_get_result	; jump if failed to send command
+	jc	.error_cmd_pop		; jump if failed to send command
 
 	; The largest changes for BBPC to disable DMA are here
 	; Rather than poll IRQ6 waiting for DMA and FD controllers to finish
@@ -414,27 +419,25 @@ int_13_fn04:
 	; We are assuming we are not using timer for missing system clock interrupts and no watchdog hardware
 	
 ;	call	fdc_wait_irq ; This trashes al, Carry Set if no Interrrupt and timed out, ah=80
-    call rw_opn  ; Calls a heavily modified version of PC-Jr rw_opn procedure and calls fdc_get_result and does similar to fdc_get_error error in ah
-	
-	;jc	.error_fdc_get_result
-  
-	;mov	cl,7
-	;call	fdc_get_result		; read result bytes
-	jc	.error_end_io
+	call	rw_opn			; Non-DMA PIO transfer + result phase + status check
+	pop	dx			; pop ST1_OR retry counter (flags preserved)
+	jnc	short .io_ok
+	cmp	ah,fdc_e_dma		; overrun / underrun?
+	jne	.error_end_io
+	dec	dx
+	js	.error_end_io
+	push	dx
+	jmp	.retry_io
 
-	;call	fdc_get_error
-
+.io_ok:
 	mov	ch,byte [bp+int_13_ch]	; CH = cylinder
-;	mov	dh,byte [bp+int_13_dh]	; DH = head
-					; Optimization: DH is preserved
-	call	fdc_end_io		; return number of last sector in BL
-	mov	al, 0xD9		; rw_opn returned and last sector
+	mov	dh,byte [bp+int_13_dh]	; DH = head (DX was 0x03F4 in rw_opn)
+	call	fdc_end_io		; update motor timeout (preserves AX: AH=0, AL=sectors)
+	push	ax
+	mov	al, 0xD9		; rw_opn returned and sectors transferred
 	out	post_reg,al
-
-	mov	al,bl			; AL = last transferred sector
-	out	post_reg,al ; Output to POST last sector transferred
-
-	sub	al,byte [bp+int_13_cl]	; minus the first sector
+	pop	ax
+	out	post_reg,al		; Output to POST sectors transferred
 
 .zero_sectors:
 	or	ah,ah
@@ -448,6 +451,8 @@ int_13_fn04:
 	mov	byte [bp+int_13_al],al	; number of transferred sectors
 	jmp	int_13_upd_exit
 
+.error_cmd_pop:
+	pop	dx			; discard ST1_OR retry counter
 .error_fdc_get_result:
 	mov	cl,7
 	push	ax

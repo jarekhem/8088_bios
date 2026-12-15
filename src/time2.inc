@@ -77,7 +77,11 @@ int_08:
 	dec	byte [fdc_motor_tout]
 	jnz	.1
 	and	byte [fdc_motor_state],0F0h ; update fdc_motor_state byte
+%ifdef NO_DMA
+	mov	al,04h			; turn off motors, keep DMA + IRQ disabled
+%else
 	mov	al,0Ch			; turn off motors, enable DMA + IRQ
+%endif
 	mov	dx,fdc_dor_reg		; write it to Digital Output register
 	out	dx,al
 .1:
