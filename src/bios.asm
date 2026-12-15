@@ -164,6 +164,23 @@ nmi_enable	equ	80h	; enable NMI OR mask (bit 7 = 1)
 
 pic_freq	equ	1193182	; PIC input frequency - 14318180 MHz / 12
 
+%ifdef MACHINE_V50SBC
+EXWB	equ	0xFFED
+TCKS	equ	0xFFF0
+SBCR	equ	0xFFF1
+RFCR	equ	0xFFF2
+WMB	equ	0xFFF4
+WCY1	equ	0xFFF5
+WCY2	equ	0xFFF6
+SCTL	equ	0xFFF7
+TULA	equ	0xFFF9
+IULA	equ	0xFFFA
+DULA	equ	0xFFFB
+OPHA	equ	0xFFFC
+OPSEL	equ	0xFFFD
+OPCN	equ	0xFFFE
+%endif ; MACHINE_V50SBC
+
 ;========================================================================
 ; BIOS data area variables
 ;------------------------------------------------------------------------
@@ -701,22 +718,6 @@ init_v40:
 ; init_v40 - Initialize NEC V40 built-in peripheral registers
 ;-------------------------------------------------------------------------	
 %ifdef MACHINE_V50SBC
-EXWB    equ 0xFFED
-
-TCKS    equ 0xFFF0
-SBCR    equ 0xFFF1
-RFCR    equ 0xFFF2
-WMB		equ 0xFFF4
-WCY1    equ 0xFFF5
-
-SCTL    equ 0xFFF7
-TULA    equ 0xFFF9
-IULA    equ 0xFFFA
-DULA    equ 0xFFFB
-OPHA    equ 0xFFFC
-OPSEL   equ 0xFFFD
-OPCN	equ 0xFFFE
-
 init_v50:
     mov al, 0x00	; CLK/2
     mov dx, SBCR
@@ -754,16 +755,20 @@ init_v50:
     mov dx, TCKS
 	out dx, al
 
-	mov al, 0x00 ; No additional division
+	mov al, 0x00 ; No additional wait extension (hardware default)
     mov dx, EXWB
 	out dx, al
 
-	mov al, 0x70 ; LMB = 512k, UMB = 32k
+	mov al, 0x00 ; Hardware default boundaries (LMB=32k, UMB=32k)
     mov dx, WMB
 	out dx, al
 
-	mov al, 0x04 ; One WS in RAM above 512k, 0 everywhere else
+	mov al, 0xFF ; Hardware default wait states (3 WS everywhere)
     mov dx, WCY1
+	out dx, al
+
+	mov al, 0x0F ; Hardware default DMA/Refresh wait states (3 WS)
+    mov dx, WCY2
 	out dx, al
 
 	jmp	post_init_v50
@@ -1117,6 +1122,9 @@ low_ram_ok:
 	out	post_reg,al
 %ifdef AT_KEYBOARD
 	call	kbc_init
+%ifdef MACHINE_V50SBC
+	call	v50_init_clk_from_dip
+%endif ; MACHINE_V50SBC
 %else ; AT_KEYBOARD
 %ifndef MACHINE_BOOK8088
 	in	al,ppi_pb_reg

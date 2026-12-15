@@ -173,7 +173,175 @@ detect_cpu:
 	pop	ax
 	ret
 
-%ifdef MACHINE_HOMEBREW8088 or MACHINE_V50SBC
+%ifdef MACHINE_V50SBC
+; Measure NEC V50HL CPU core clock frequency in silicon via TCKS + PIT Ch0/Ch2:
+;   - PIT Ch0 (CS0=1) clocked by external 1.193182 MHz TCLK (reference)
+;   - PIT Ch2 (CS2=0, PS=00) clocked by internal CLKOUT / 2 = F_gen / 4
+;   - F_gen [10 kHz units] = (delta_c2 * 5250) / (delta_c0 * 11)
+;   - F_cpu = F_gen / divider (from SBCR bits 4:3: /2, /4, /8, /16)
+.estimate_clock:
+	push	ax
+	push	bx
+	push	cx
+	push	dx
+	push	si
+	mov	si,msg_est
+	call	print
+
+	pushf
+	cli
+
+	in	al,ppi_pb_reg		; save Port B (0x61)
+	push	ax
+	and	al,0FCh			; Gate 2 = 0, Speaker data = 0
+	out	ppi_pb_reg,al
+
+	mov	dx,TCKS
+	in	al,dx			; save original TCKS (0x1C)
+	push	ax
+
+	; Program Ch0 (Mode 0, 0xFFFF) and Ch2 (Mode 0, 0xFFFF)
+	mov	al,30h
+	out	pit_ctl_reg,al
+	mov	al,0FFh
+	out	pit_ch0_reg,al
+	out	pit_ch0_reg,al
+
+	mov	al,0B0h
+	out	pit_ctl_reg,al
+	mov	al,0FFh
+	out	pit_ch2_reg,al
+	out	pit_ch2_reg,al
+
+	; Switch Ch2 clock to CLKOUT / 2 (CS2=0, PS=00), keep Ch0/Ch1 on TCLK
+	pop	ax
+	push	ax
+	and	al,0ECh
+	out	dx,al
+
+	; Enable Gate 2 (bit 0 = 1), keep speaker off (bit 1 = 0)
+	in	al,ppi_pb_reg
+	and	al,0FDh
+	or	al,01h
+	out	ppi_pb_reg,al
+
+	; Simultaneous Read-Back Latch Ch0 + Ch2 (0xD6) -> start counts
+	mov	al,0D6h
+	out	pit_ctl_reg,al
+	in	al,pit_ch0_reg
+	mov	bl,al
+	in	al,pit_ch0_reg
+	mov	bh,al			; BX = c0_start
+	in	al,pit_ch2_reg
+	mov	cl,al
+	in	al,pit_ch2_reg
+	mov	ch,al			; CX = c2_start
+
+.wait_ref:
+	xor	al,al			; latch Ch0
+	out	pit_ctl_reg,al
+	in	al,pit_ch0_reg
+	mov	ah,al
+	in	al,pit_ch0_reg
+	xchg	al,ah			; AX = cur_c0
+	mov	si,bx
+	sub	si,ax			; SI = elapsed Ch0 ticks
+	cmp	si,2386			; ~2.0 ms @ 1.193182 MHz
+	jb	short .wait_ref
+
+	; Simultaneous Read-Back Latch Ch0 + Ch2 (0xD6) -> end counts
+	mov	al,0D6h
+	out	pit_ctl_reg,al
+	in	al,pit_ch0_reg
+	mov	dl,al
+	in	al,pit_ch0_reg
+	mov	dh,al
+	sub	bx,dx			; BX = delta_c0
+
+	in	al,pit_ch2_reg
+	mov	dl,al
+	in	al,pit_ch2_reg
+	mov	dh,al
+	sub	cx,dx			; CX = delta_c2
+
+	; Restore TCKS, Port B, and PIT Ch0 Mode 3 (18.2 Hz)
+	pop	ax
+	mov	dx,TCKS
+	out	dx,al
+	pop	ax
+	out	ppi_pb_reg,al
+
+	mov	al,36h
+	out	pit_ctl_reg,al
+	xor	al,al
+	out	pit_ch0_reg,al
+	out	pit_ch0_reg,al
+
+	popf
+
+	xor	ax,ax
+	test	bx,bx
+	jz	short .print_mhz	; guard against div-by-zero
+
+	mov	ax,11
+	mul	bx
+	mov	bx,ax			; BX = delta_c0 * 11
+
+	mov	ax,5250
+	mul	cx			; DX:AX = delta_c2 * 5250
+	div	bx			; AX = F_gen [10 kHz units], DX = rem
+
+	shl	dx,1
+	cmp	dx,bx
+	jb	short .apply_div
+	inc	ax
+
+.apply_div:
+	mov	dx,SBCR
+	mov	bx,ax			; BX = F_gen [10 kHz units]
+	in	al,dx			; bits 4:3 -> 00:/2, 08:/4, 10:/8, 18:/16
+	and	al,18h
+	mov	cl,3
+	shr	al,cl
+	inc	al			; CL = shift count 1..4
+	mov	cl,al
+	mov	ax,bx
+	shr	ax,cl			; divide F_gen by 2/4/8/16
+	adc	ax,0			; round half-up
+
+.print_mhz:
+	mov	bl,100
+	div	bl			; AL = MHz, AH = hundredths
+
+	mov	bx,ax
+	xor	ah,ah
+	call	print_dec		; Integer part
+	mov	ax,0E2Eh		; decimal point
+	int	10h
+	xor	ah,ah
+	mov	al,bh
+	cmp	al,10
+	jae	short .two_digits
+	push	ax
+	mov	ax,0E30h		; leading zero
+	int	10h
+	pop	ax
+
+.two_digits:
+	call	print_dec
+	mov	si,msg_mhz
+	call	print
+	mov	si,msg_crlf
+	call	print
+
+	pop	si
+	pop	dx
+	pop	cx
+	pop	bx
+	pop	ax
+	ret
+
+%elifdef MACHINE_HOMEBREW8088
 ; Estimate CPU clock frequency
 ; Algorithm:
 ; Run a cycle that's setup + a loop of 100 "AAA".
@@ -530,3 +698,126 @@ set_cpu_clk_turbo:
 	ret
 %endif ; MACHINE_XI8088
 %endif ; TURBO_MODE
+
+%ifdef MACHINE_V50SBC
+;=========================================================================
+; v50_init_clk_from_dip - Read DIP-4 (P15) & DIP-5 (P14) from KBC Port 1
+;                         and apply V50HL SBCR divider + Turbo LED (P21)
+;   DIP-4=OFF, DIP-5=OFF -> /2  (00h, Turbo LED ON)
+;   DIP-4=OFF, DIP-5=ON  -> /4  (08h, Turbo LED OFF)
+;   DIP-4=ON,  DIP-5=OFF -> /8  (10h, Turbo LED OFF)
+;   DIP-4=ON,  DIP-5=ON  -> /16 (18h, Turbo LED OFF)
+;-------------------------------------------------------------------------
+v50_init_clk_from_dip:
+	push	ax
+	pushf
+	cli
+	mov	al,kbc_cmd_kbd_dis
+	call	kbc_write_command
+	jc	short .default_div2
+	call	kbc_flush
+	mov	al,kbc_cmd_rd_in	; 0xC0: Read KBC Input Port (Port 1)
+	call	kbc_write_command
+	jc	short .default_div2
+	call	kbc_data_read
+	jc	short .default_div2
+	; Invert DIP-4 (bit 5) and DIP-5 (bit 4), shift to SBCR bits 4:3
+	xor	al,30h
+	shr	al,1
+	and	al,18h
+	jmp	short .got_div
+.default_div2:
+	xor	al,al			; fallback: /2 (max frequency)
+.got_div:
+	push	ax
+	mov	al,kbc_cmd_kbd_ena
+	call	kbc_write_command
+	pop	ax
+	popf
+	call	v50_set_clk_div
+	pop	ax
+	ret
+
+;=========================================================================
+; v50_clk_div2 / div4 / div8 - Preset CPU divider + Turbo LED helpers
+;-------------------------------------------------------------------------
+v50_clk_div2:
+	push	ax
+	mov	al,00h
+	call	v50_set_clk_div
+	pop	ax
+	ret
+
+v50_clk_div4:
+	push	ax
+	mov	al,08h
+	call	v50_set_clk_div
+	pop	ax
+	ret
+
+v50_clk_div8:
+	push	ax
+	mov	al,10h
+	call	v50_set_clk_div
+	pop	ax
+	ret
+
+;=========================================================================
+; v50_set_clk_div - Set V50HL SBCR divider and update /TBLED (KBC P21)
+; Input:
+;	AL = divider bits (00h=/2, 08h=/4, 10h=/8, 18h=/16)
+; Output:
+;	all registers and flags preserved; LED ON iff divider == /2 (00h)
+;-------------------------------------------------------------------------
+v50_set_clk_div:
+	pushf
+	push	ax
+	push	bx
+	push	dx
+
+	mov	bl,al
+	and	bl,18h			; BL = new SBCR bits 4:3
+	mov	dx,SBCR
+	in	al,dx
+	cmp	al,0FFh
+	jne	short .sbcr_ok
+	xor	al,al
+.sbcr_ok:
+	and	al,0E7h
+	or	al,bl
+	out	dx,al
+
+	; Update Turbo LED on KBC Port 2 bit 1 (P21: 0=ON at /2, 1=OFF otherwise)
+	cli
+	in	al,kbc_status_reg
+	test	al,kbc_stat_obf		; don't disturb pending keyboard byte
+	jnz	short .led_done
+	mov	al,kbc_cmd_kbd_dis
+	call	kbc_write_command
+	jc	short .led_ena
+	mov	al,0D0h			; Read KBC Output Port (Port 2)
+	call	kbc_write_command
+	jc	short .led_ena
+	call	kbc_data_read
+	jc	short .led_ena
+	or	al,01h			; never pull P20 low
+	test	bl,bl			; max speed (/2 -> BL == 0)?
+	jz	short .led_on
+	or	al,02h			; P21 = 1 -> Turbo LED OFF
+	jmp	short .led_write
+.led_on:
+	and	al,0FDh			; P21 = 0 -> Turbo LED ON
+.led_write:
+	mov	ah,al
+	mov	al,0D1h			; Write KBC Output Port (Port 2)
+	call	kbc_send_cmd
+.led_ena:
+	mov	al,kbc_cmd_kbd_ena
+	call	kbc_write_command
+.led_done:
+	pop	dx
+	pop	bx
+	pop	ax
+	popf
+	ret
+%endif ; MACHINE_V50SBC

@@ -360,6 +360,23 @@ int_09:
 %endif ; MACHINE_FE2010A
 	jmp	keyboard_int_exit
 
+%elifdef MACHINE_V50SBC
+	cmp	al,42h			; F8 scancode (/8)
+	jne	short .check_v50_mid
+	call	v50_clk_div8
+	jmp	keyboard_int_exit
+
+.check_v50_mid:
+	cmp	al,3Eh			; F4 scancode (/4)
+	jne	short .check_v50_hi
+	call	v50_clk_div4
+	jmp	keyboard_int_exit
+
+.check_v50_hi:
+	cmp	al,3Ch			; F2 scancode (/2 + Turbo LED)
+	jne	.6
+	call	v50_clk_div2
+	jmp	keyboard_int_exit
 %endif ; TURBO_MODE
 
 ; Check for the INS key here. This one needs to toggle the ins bit
